@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   X,
@@ -9,6 +9,7 @@ import {
   Receipt,
   Loader2,
   Edit3,
+  Calendar,
 } from "lucide-react";
 import { ExpenseCategory, IExpense } from "@/models/Expense";
 import ConfirmDeleteModal from "@/components/ui/ConfirmDeleteModal";
@@ -16,18 +17,31 @@ import {
   STANDARD_CATEGORIES,
   formatCategoryLabel,
 } from "@/features/finance/constants/categories";
+import {
+  FINANCE_QUERY_KEYS,
+  invalidateFinanceQueries,
+} from "@/features/finance/constants/query-keys";
 
 interface ExpenseModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSuccess?: () => void;
+  expenseToEdit?: IExpense | null;
+  defaultTargetDate?: string;
 }
 
-export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModalProps) {
+export default function ExpenseModal({
+  isOpen,
+  onClose,
+  onSuccess,
+  expenseToEdit = null,
+  defaultTargetDate,
+}: ExpenseModalProps) {
   const queryClient = useQueryClient();
   const [amount, setAmount] = useState("");
   const [category, setCategory] = useState<ExpenseCategory>("FOOD");
   const [description, setDescription] = useState("");
+  const [targetDate, setTargetDate] = useState("");
   const [editingExpense, setEditingExpense] = useState<IExpense | null>(null);
   const [expenseToDelete, setExpenseToDelete] = useState<IExpense | null>(null);
 
@@ -36,7 +50,7 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
     totalSpent: number;
     targetDate: string;
   }>({
-    queryKey: ["expenses-today"],
+    queryKey: FINANCE_QUERY_KEYS.expensesToday(),
     queryFn: async () => {
       const res = await fetch("/api/expenses");
       if (!res.ok) return { expenses: [], totalSpent: 0, targetDate: "" };
@@ -45,6 +59,24 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
     },
     enabled: isOpen,
   });
+
+  // Synchronize external expenseToEdit / defaultTargetDate whenever modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+    if (expenseToEdit) {
+      setEditingExpense(expenseToEdit);
+      setAmount(expenseToEdit.amount.toString());
+      setCategory(expenseToEdit.category);
+      setDescription(expenseToEdit.description);
+      setTargetDate(expenseToEdit.targetDate);
+    } else {
+      setEditingExpense(null);
+      setAmount("");
+      setCategory("FOOD");
+      setDescription("");
+      setTargetDate(defaultTargetDate || data?.targetDate || "");
+    }
+  }, [isOpen, expenseToEdit, defaultTargetDate, data?.targetDate]);
 
   // Merge standard categories with any active custom categories from today's expenses or editing item
   const allCategoryOptions = (() => {
@@ -82,25 +114,29 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
   })();
 
   const createExpenseMutation = useMutation({
-    mutationFn: async (payload: { amount: number; category: ExpenseCategory; description: string }) => {
+    mutationFn: async (payload: {
+      amount: number;
+      category: ExpenseCategory;
+      description: string;
+      targetDate?: string;
+    }) => {
       const res = await fetch("/api/expenses", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      return res.json();
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || "Failed to log expense");
+      return json;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["expenses-today"] });
-      queryClient.invalidateQueries({ queryKey: ["daily-protocol"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-overview"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-analytics"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-budget"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-report"] });
+      invalidateFinanceQueries(queryClient);
       onSuccess?.();
       setAmount("");
       setDescription("");
+      if (defaultTargetDate) {
+        onClose();
+      }
     },
   });
 
@@ -110,27 +146,31 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
       payload,
     }: {
       id: string;
-      payload: { amount: number; category: ExpenseCategory; description: string };
+      payload: {
+        amount: number;
+        category: ExpenseCategory;
+        description: string;
+        targetDate?: string;
+      };
     }) => {
       const res = await fetch(`/api/expenses/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      return res.json();
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || "Failed to update expense");
+      return json;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["expenses-today"] });
-      queryClient.invalidateQueries({ queryKey: ["daily-protocol"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-overview"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-analytics"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-budget"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-report"] });
+      invalidateFinanceQueries(queryClient);
       onSuccess?.();
       setEditingExpense(null);
       setAmount("");
       setDescription("");
+      if (expenseToEdit) {
+        onClose();
+      }
     },
   });
 
@@ -139,16 +179,12 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
       const res = await fetch(`/api/expenses/${id}`, {
         method: "DELETE",
       });
-      return res.json();
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || "Failed to delete expense");
+      return json;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["expenses-today"] });
-      queryClient.invalidateQueries({ queryKey: ["daily-protocol"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-overview"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-analytics"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-budget"] });
-      queryClient.invalidateQueries({ queryKey: ["finance-report"] });
+      invalidateFinanceQueries(queryClient);
       onSuccess?.();
       setExpenseToDelete(null);
     },
@@ -161,6 +197,8 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
     const num = parseFloat(amount);
     if (isNaN(num) || num <= 0 || !description.trim()) return;
 
+    const cleanDate = targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate) ? targetDate : undefined;
+
     if (editingExpense) {
       updateExpenseMutation.mutate({
         id: editingExpense._id.toString(),
@@ -168,6 +206,7 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
           amount: num,
           category,
           description: description.trim(),
+          targetDate: cleanDate,
         },
       });
     } else {
@@ -175,6 +214,7 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
         amount: num,
         category,
         description: description.trim(),
+        targetDate: cleanDate,
       });
     }
   };
@@ -184,12 +224,18 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
     setAmount(item.amount.toString());
     setCategory(item.category);
     setDescription(item.description);
+    setTargetDate(item.targetDate);
   };
 
   const cancelEdit = () => {
+    if (expenseToEdit) {
+      onClose();
+      return;
+    }
     setEditingExpense(null);
     setAmount("");
     setDescription("");
+    setTargetDate(defaultTargetDate || data?.targetDate || "");
   };
 
   return (
@@ -207,8 +253,8 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
               </h3>
               <p className="text-[10px] sm:text-[11px] text-[#94A3B8]">
                 {editingExpense
-                  ? "Update amount, category, or note"
-                  : "Log & analyze today's spending ledger"}
+                  ? "Update amount, category, date, or note"
+                  : "Log & analyze spending ledger"}
               </p>
             </div>
           </div>
@@ -220,19 +266,25 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
           </button>
         </div>
 
-        {/* Total Banner */}
-        <div className="p-3 sm:p-3.5 rounded-xl bg-[#050608] border border-[#1F2435] flex items-center justify-between shrink-0">
-          <span className="text-[11px] sm:text-xs text-[#94A3B8] font-mono uppercase tracking-wider">
-            TOTAL SPENT TODAY
-          </span>
-          <span className="text-lg sm:text-xl font-bold font-mono text-emerald-400">
-            ₹{data?.totalSpent?.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) || "0.00"}
-          </span>
-        </div>
+        {/* Total Banner (when viewing today's logger) */}
+        {!expenseToEdit && (
+          <div className="p-3 sm:p-3.5 rounded-xl bg-[#050608] border border-[#1F2435] flex items-center justify-between shrink-0">
+            <span className="text-[11px] sm:text-xs text-[#94A3B8] font-mono uppercase tracking-wider">
+              TOTAL SPENT TODAY
+            </span>
+            <span className="text-lg sm:text-xl font-bold font-mono text-emerald-400">
+              ₹
+              {data?.totalSpent?.toLocaleString("en-IN", {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              }) || "0.00"}
+            </span>
+          </div>
+        )}
 
         {/* Input Form */}
         <form onSubmit={handleSubmit} className="space-y-3 shrink-0">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="text-[10px] text-[#94A3B8] uppercase block mb-1">
                 Amount (₹)
@@ -244,8 +296,10 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
                 <input
                   type="number"
                   step="0.01"
+                  min="0.01"
                   required
                   placeholder="0.00"
+                  onWheel={(e) => e.currentTarget.blur()}
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
                   className="w-full pl-8 pr-3 py-2 rounded-lg bg-[#050608] border border-[#1F2435] text-xs text-white placeholder-[#475569] focus:outline-none focus:border-[#00F0FF]"
@@ -268,6 +322,19 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
                   </option>
                 ))}
               </select>
+            </div>
+
+            <div>
+              <label className="text-[10px] text-[#94A3B8] uppercase block mb-1 flex items-center gap-1">
+                <Calendar className="w-3 h-3 text-[#64748B]" />
+                <span>Date</span>
+              </label>
+              <input
+                type="date"
+                value={targetDate}
+                onChange={(e) => setTargetDate(e.target.value)}
+                className="w-full px-2.5 py-2 rounded-lg bg-[#050608] border border-[#1F2435] text-xs text-white focus:outline-none focus:border-[#00F0FF] [color-scheme:dark]"
+              />
             </div>
           </div>
 
@@ -313,57 +380,65 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
           </div>
         </form>
 
-        {/* Expenses List */}
-        <div className="flex-1 overflow-y-auto space-y-2 pr-1 min-h-[140px]">
-          <span className="text-[10px] text-[#64748B] uppercase tracking-wider block">
-            TODAY&apos;S TRANSACTIONS ({data?.expenses?.length || 0})
-          </span>
+        {/* Today's Expenses List (hidden if opened directly to edit a historical ledger item) */}
+        {!expenseToEdit && (
+          <div className="flex-1 overflow-y-auto space-y-2 pr-1 min-h-[140px]">
+            <span className="text-[10px] text-[#64748B] uppercase tracking-wider block">
+              TODAY&apos;S TRANSACTIONS ({data?.expenses?.length || 0})
+            </span>
 
-          {isLoading ? (
-            <div className="flex justify-center py-6">
-              <Loader2 className="w-5 h-5 text-[#00F0FF] animate-spin" />
-            </div>
-          ) : !data?.expenses || data.expenses.length === 0 ? (
-            <div className="text-center py-6 text-xs text-[#64748B] font-mono">
-              No expenses recorded today yet.
-            </div>
-          ) : (
-            data.expenses.map((item) => (
-              <div
-                key={item._id.toString()}
-                className="flex items-center justify-between p-2.5 rounded-lg bg-[#050608] border border-[#1F2435] text-xs font-mono gap-2 hover:border-[#1F2435]/80 transition-colors"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-[#131620] border border-[#1F2435] text-emerald-400">
-                      {formatCategoryLabel(item.category)}
+            {isLoading ? (
+              <div className="flex justify-center py-6">
+                <Loader2 className="w-5 h-5 text-[#00F0FF] animate-spin" />
+              </div>
+            ) : !data?.expenses || data.expenses.length === 0 ? (
+              <div className="text-center py-6 text-xs text-[#64748B] font-mono">
+                No expenses recorded today yet.
+              </div>
+            ) : (
+              data.expenses.map((item) => (
+                <div
+                  key={item._id.toString()}
+                  className="flex items-center justify-between p-2.5 rounded-lg bg-[#050608] border border-[#1F2435] text-xs font-mono gap-2 hover:border-[#1F2435]/80 transition-colors"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-[#131620] border border-[#1F2435] text-emerald-400">
+                        {formatCategoryLabel(item.category)}
+                      </span>
+                      <span className="text-white font-medium truncate">
+                        {item.description}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+                    <span className="font-bold text-emerald-400">
+                      ₹
+                      {item.amount.toLocaleString("en-IN", {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
                     </span>
-                    <span className="text-white font-medium truncate">{item.description}</span>
+                    <button
+                      onClick={() => startEdit(item)}
+                      className="text-[#64748B] hover:text-[#00F0FF] transition-colors p-1 cursor-pointer"
+                      title="Edit record"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => setExpenseToDelete(item)}
+                      className="text-[#64748B] hover:text-rose-400 transition-colors p-1 cursor-pointer"
+                      title="Delete record"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
-                <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-                  <span className="font-bold text-emerald-400">
-                    ₹{item.amount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                  </span>
-                  <button
-                    onClick={() => startEdit(item)}
-                    className="text-[#64748B] hover:text-[#00F0FF] transition-colors p-1 cursor-pointer"
-                    title="Edit record"
-                  >
-                    <Edit3 className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    onClick={() => setExpenseToDelete(item)}
-                    className="text-[#64748B] hover:text-rose-400 transition-colors p-1 cursor-pointer"
-                    title="Delete record"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
+              ))
+            )}
+          </div>
+        )}
 
         {/* Delete Confirmation Modal */}
         <ConfirmDeleteModal
@@ -375,7 +450,11 @@ export default function ExpenseModal({ isOpen, onClose, onSuccess }: ExpenseModa
             }
           }}
           title="DELETE EXPENSE RECORD"
-          itemName={expenseToDelete ? `₹${expenseToDelete.amount} (${expenseToDelete.description})` : "Expense"}
+          itemName={
+            expenseToDelete
+              ? `₹${expenseToDelete.amount} (${expenseToDelete.description})`
+              : "Expense"
+          }
           description="Are you sure you want to remove this transaction entry from today's ledger?"
           warningText="Today's financial audit spending total and protocol progress will recalculate automatically."
           isPending={deleteExpenseMutation.isPending}

@@ -4,6 +4,75 @@ import Expense, { IExpense } from "@/models/Expense";
 import { BudgetService } from "./budget.service";
 import { formatCategoryLabel } from "../constants/categories";
 import { CacheService } from "@/lib/cache.service";
+import {
+  type FinanceTimeView,
+  addDays,
+  formatDisplayDate,
+  formatMonthLabel,
+  formatShortDate,
+  getDaysInMonth,
+  getHourInTimezone,
+  getMonthRange,
+  getTodayInTimezone,
+  getWeekRange,
+  getWeekdayShort,
+} from "../utils/date";
+
+export interface CategoryDistributionItem {
+  category: string;
+  amount: number;
+  percentage: number;
+}
+
+export interface ExpenditureBarItem {
+  key: string;
+  date: string;
+  label: string;
+  shortLabel: string;
+  amount: number;
+  transactionCount: number;
+  categoryDistribution: CategoryDistributionItem[];
+}
+
+export interface OverspendingInsightItem {
+  id: string;
+  severity: "CRITICAL" | "WARNING" | "INFO" | "HEALTHY";
+  title: string;
+  message: string;
+  category?: string;
+  excessAmount?: number;
+}
+
+export interface PeriodAnalyticsData {
+  view: FinanceTimeView;
+  timezone: string;
+  startDate: string;
+  endDate: string;
+  anchorDate: string;
+  month: string;
+  periodLabel: string;
+  summary: {
+    totalExpenses: number;
+    transactionCount: number;
+    dailyAverage: number;
+    highestExpense: {
+      amount: number;
+      category: string;
+      description: string;
+      targetDate: string;
+    } | null;
+    highestSpendingDay: { date: string; amount: number } | null;
+    highestCategory: { category: string; label: string; amount: number } | null;
+    previousWeekTotal: number | null;
+    weekOverWeekDelta: number | null;
+    weekOverWeekPercent: number | null;
+  };
+  bars: ExpenditureBarItem[];
+  categoryDistribution: CategoryDistributionItem[];
+  overspendingInsights: OverspendingInsightItem[];
+  transactions: IExpense[];
+  monthlyOverview: FinancialOverviewData | null;
+}
 
 export interface CategoryComparison {
   category: string;
@@ -51,6 +120,24 @@ export interface MonthlyFinancialReportData {
 }
 
 export class FinancialAnalyticsService {
+  /**
+   * Builds a sorted CategoryDistributionItem array from a category->amount map.
+   */
+  private static buildCategoryDistribution(
+    catMap: Map<string, number>,
+    totalSpent: number
+  ): CategoryDistributionItem[] {
+    return Array.from(catMap.entries())
+      .filter(([, amount]) => amount > 0)
+      .map(([category, amount]) => ({
+        category,
+        amount,
+        percentage:
+          totalSpent > 0 ? Math.round((amount / totalSpent) * 1000) / 10 : 0,
+      }))
+      .sort((a, b) => b.amount - a.amount);
+  }
+
   /**
    * Calculates previous YYYY-MM string (e.g., "2026-11" -> "2026-10")
    */
@@ -347,6 +434,440 @@ export class FinancialAnalyticsService {
         previous,
         deltas,
         insights,
+      };
+    }, 600);
+  }
+
+  /**
+   * Single canonical aggregation endpoint powering DAY, WEEK, and MONTH views.
+   * Ensures KPIs, Expenditure Velocity Chart, Category Donut, Overspending Insights,
+   * and Transactions Ledger are always derived from the exact same canonical Expense records.
+   */
+  static async getPeriodAnalytics(
+    userId: string | Types.ObjectId,
+    options: {
+      view: FinanceTimeView;
+      date?: string;
+      month?: string;
+      timezone?: string;
+    }
+  ): Promise<PeriodAnalyticsData> {
+    const userObjId = typeof userId === "string" ? new Types.ObjectId(userId) : userId;
+    const timezone = options.timezone || "UTC";
+    const todayStr = getTodayInTimezone(timezone);
+    const view: FinanceTimeView = options.view || "MONTH";
+
+    const anchorDate =
+      options.date && /^\d{4}-\d{2}-\d{2}$/.test(options.date)
+        ? options.date
+        : todayStr;
+
+    const month =
+      options.month && /^\d{4}-\d{2}$/.test(options.month)
+        ? options.month
+        : anchorDate.slice(0, 7);
+
+    let startDate = anchorDate;
+    let endDate = anchorDate;
+    let periodLabel = formatDisplayDate(anchorDate);
+    let budgetMonth = anchorDate.slice(0, 7);
+
+    if (view === "WEEK") {
+      const week = getWeekRange(anchorDate);
+      startDate = week.startDate;
+      endDate = week.endDate;
+      periodLabel = week.label;
+      // Use Thursday (index 3) of the week as the representative month for budget pacing
+      budgetMonth = week.days[3].slice(0, 7);
+    } else if (view === "MONTH") {
+      const monthRange = getMonthRange(month);
+      startDate = monthRange.startDate;
+      endDate = monthRange.endDate;
+      periodLabel = formatMonthLabel(month);
+      budgetMonth = month;
+    }
+
+    const cacheKey = CacheService.keys.financePeriod(
+      userObjId.toString(),
+      view,
+      `${startDate}:${endDate}:${budgetMonth}:${timezone}`
+    );
+
+    return CacheService.getOrSet(cacheKey, async () => {
+      await dbConnect();
+
+      const prevWeekStart = addDays(startDate, -7);
+      const prevWeekEnd = addDays(endDate, -7);
+
+      const [expenses, budget, prevWeekExpenses, monthlyOverview] = await Promise.all([
+        Expense.find({
+          userId: userObjId,
+          targetDate: { $gte: startDate, $lte: endDate },
+        })
+          .sort({ targetDate: -1, createdAt: -1 })
+          .lean(),
+        BudgetService.getOrCreateBudget(userObjId, budgetMonth),
+        view === "WEEK"
+          ? Expense.find({
+              userId: userObjId,
+              targetDate: { $gte: prevWeekStart, $lte: prevWeekEnd },
+            }).lean()
+          : Promise.resolve([]),
+        view === "MONTH"
+          ? this.getMonthlyOverview(userObjId, month)
+          : Promise.resolve(null),
+      ]);
+
+      const typedExpenses = expenses as unknown as IExpense[];
+
+      // Overall period totals & category map
+      let totalExpenses = 0;
+      const periodCatMap = new Map<string, number>();
+      let highestExpense: PeriodAnalyticsData["summary"]["highestExpense"] = null;
+
+      // Grouping maps for bars
+      const dayGroups = new Map<
+        string,
+        { amount: number; count: number; cats: Map<string, number> }
+      >();
+      const hourGroups = new Map<
+        number,
+        { amount: number; count: number; cats: Map<string, number> }
+      >();
+
+      for (const exp of typedExpenses) {
+        const amt = exp.amount || 0;
+        const cat = (exp.category || "MISCELLANEOUS").trim().toUpperCase();
+        totalExpenses += amt;
+        periodCatMap.set(cat, (periodCatMap.get(cat) || 0) + amt);
+
+        if (!highestExpense || amt > highestExpense.amount) {
+          highestExpense = {
+            amount: amt,
+            category: cat,
+            description: exp.description,
+            targetDate: exp.targetDate,
+          };
+        }
+
+        // Day grouping
+        if (!dayGroups.has(exp.targetDate)) {
+          dayGroups.set(exp.targetDate, {
+            amount: 0,
+            count: 0,
+            cats: new Map<string, number>(),
+          });
+        }
+        const dGroup = dayGroups.get(exp.targetDate)!;
+        dGroup.amount += amt;
+        dGroup.count += 1;
+        dGroup.cats.set(cat, (dGroup.cats.get(cat) || 0) + amt);
+
+        // Hour grouping (for DAY view using actual createdAt timestamp)
+        if (view === "DAY") {
+          const hr = exp.createdAt
+            ? getHourInTimezone(exp.createdAt, timezone)
+            : 12;
+          if (!hourGroups.has(hr)) {
+            hourGroups.set(hr, {
+              amount: 0,
+              count: 0,
+              cats: new Map<string, number>(),
+            });
+          }
+          const hGroup = hourGroups.get(hr)!;
+          hGroup.amount += amt;
+          hGroup.count += 1;
+          hGroup.cats.set(cat, (hGroup.cats.get(cat) || 0) + amt);
+        }
+      }
+
+      const categoryDistribution = this.buildCategoryDistribution(
+        periodCatMap,
+        totalExpenses
+      );
+
+      const highestCategory =
+        categoryDistribution.length > 0
+          ? {
+              category: categoryDistribution[0].category,
+              label: formatCategoryLabel(categoryDistribution[0].category),
+              amount: categoryDistribution[0].amount,
+            }
+          : null;
+
+      // Build bars cleanly based on view
+      const bars: ExpenditureBarItem[] = [];
+      let highestSpendingDay: { date: string; amount: number } | null = null;
+
+      if (view === "DAY") {
+        for (let hr = 0; hr < 24; hr++) {
+          const hrStr = String(hr).padStart(2, "0");
+          const g = hourGroups.get(hr);
+          const amount = g?.amount || 0;
+          bars.push({
+            key: `hr-${hrStr}`,
+            date: anchorDate,
+            label: `${formatDisplayDate(anchorDate)} · ${hrStr}:00–${hrStr}:59`,
+            shortLabel: hr % 3 === 0 ? `${hrStr}h` : "",
+            amount,
+            transactionCount: g?.count || 0,
+            categoryDistribution: g
+              ? this.buildCategoryDistribution(g.cats, amount)
+              : [],
+          });
+        }
+        if (totalExpenses > 0) {
+          highestSpendingDay = { date: anchorDate, amount: totalExpenses };
+        }
+      } else {
+        const calendarDays =
+          view === "WEEK"
+            ? getWeekRange(anchorDate).days
+            : getMonthRange(month).days;
+
+        for (const dayStr of calendarDays) {
+          const g = dayGroups.get(dayStr);
+          const amount = g?.amount || 0;
+          const dayNum = parseInt(dayStr.slice(8, 10), 10);
+
+          if (amount > 0 && (!highestSpendingDay || amount > highestSpendingDay.amount)) {
+            highestSpendingDay = { date: dayStr, amount };
+          }
+
+          bars.push({
+            key: dayStr,
+            date: dayStr,
+            label:
+              view === "WEEK"
+                ? `${getWeekdayShort(dayStr)}, ${formatDisplayDate(dayStr)}`
+                : formatDisplayDate(dayStr),
+            shortLabel:
+              view === "WEEK"
+                ? `${getWeekdayShort(dayStr)} ${dayNum}`
+                : String(dayNum),
+            amount,
+            transactionCount: g?.count || 0,
+            categoryDistribution: g
+              ? this.buildCategoryDistribution(g.cats, amount)
+              : [],
+          });
+        }
+      }
+
+      // Daily average & week-over-week metrics
+      const daysInPeriod =
+        view === "DAY"
+          ? 1
+          : view === "WEEK"
+          ? 7
+          : getDaysInMonth(month);
+      const dailyAverage =
+        daysInPeriod > 0 ? Math.round(totalExpenses / daysInPeriod) : 0;
+
+      let previousWeekTotal: number | null = null;
+      let weekOverWeekDelta: number | null = null;
+      let weekOverWeekPercent: number | null = null;
+
+      if (view === "WEEK" && prevWeekExpenses.length > 0) {
+        previousWeekTotal = prevWeekExpenses.reduce(
+          (sum, e) => sum + (e.amount || 0),
+          0
+        );
+        weekOverWeekDelta = totalExpenses - previousWeekTotal;
+        weekOverWeekPercent =
+          previousWeekTotal > 0
+            ? Math.round((weekOverWeekDelta / previousWeekTotal) * 1000) / 10
+            : null;
+      }
+
+      // Period-accurate overspending insights (never misapplying full monthly budget as daily/weekly limit)
+      const overspendingInsights: OverspendingInsightItem[] = [];
+      const daysInBudgetMonth = getDaysInMonth(budgetMonth);
+
+      if (view === "MONTH" && monthlyOverview) {
+        if (
+          monthlyOverview.totalBudget > 0 &&
+          monthlyOverview.totalExpenses > monthlyOverview.totalBudget
+        ) {
+          const excess = monthlyOverview.totalExpenses - monthlyOverview.totalBudget;
+          overspendingInsights.push({
+            id: "monthly-total-excess",
+            severity: "CRITICAL",
+            title: "TOTAL MONTHLY BUDGET EXCEEDED",
+            message: `Spent ₹${monthlyOverview.totalExpenses.toLocaleString("en-IN")} against ₹${monthlyOverview.totalBudget.toLocaleString("en-IN")} allocated (+₹${excess.toLocaleString("en-IN")} excess).`,
+            excessAmount: excess,
+          });
+        }
+
+        for (const cat of monthlyOverview.categories) {
+          if (cat.budgeted <= 0) continue; // Only evaluate categories with configured budgets
+          const label = formatCategoryLabel(cat.category);
+          if (cat.isOverbudget) {
+            const excess = cat.actual - cat.budgeted;
+            overspendingInsights.push({
+              id: `cat-over-${cat.category}`,
+              severity: "CRITICAL",
+              category: cat.category,
+              title: `${label} Budget Exceeded`,
+              message: `${label} budget exceeded by ₹${excess.toLocaleString("en-IN")} (₹${cat.actual.toLocaleString("en-IN")} / ₹${cat.budgeted.toLocaleString("en-IN")}, ${cat.percentUsed}% used).`,
+              excessAmount: excess,
+            });
+          } else if (cat.percentUsed >= 80) {
+            overspendingInsights.push({
+              id: `cat-near-${cat.category}`,
+              severity: "WARNING",
+              category: cat.category,
+              title: `${label} Approaching Limit`,
+              message: `${label} is at ${cat.percentUsed}% of your monthly budget with ₹${cat.remaining.toLocaleString("en-IN")} remaining.`,
+            });
+          }
+        }
+
+        if (overspendingInsights.length === 0) {
+          overspendingInsights.push({
+            id: "monthly-healthy",
+            severity: "HEALTHY",
+            title: "Disciplined Capital Deployment",
+            message:
+              totalExpenses > 0
+                ? "All budgeted expense categories are strictly within monthly allocations."
+                : `No expenses recorded yet for ${periodLabel}.`,
+          });
+        }
+      } else if (view === "WEEK") {
+        // Week-over-week insight (only if previous week had recorded data)
+        if (previousWeekTotal !== null && weekOverWeekPercent !== null) {
+          if (weekOverWeekDelta! > 0) {
+            overspendingInsights.push({
+              id: "wow-increase",
+              severity: "WARNING",
+              title: "Weekly Spending Trend Up",
+              message: `Your spending this week (₹${totalExpenses.toLocaleString("en-IN")}) is ${weekOverWeekPercent}% higher (+₹${weekOverWeekDelta!.toLocaleString("en-IN")}) than the previous week (₹${previousWeekTotal.toLocaleString("en-IN")}).`,
+            });
+          } else if (weekOverWeekDelta! < 0) {
+            overspendingInsights.push({
+              id: "wow-decrease",
+              severity: "HEALTHY",
+              title: "Weekly Spending Reduced",
+              message: `You spent ${Math.abs(weekOverWeekPercent)}% less (-₹${Math.abs(weekOverWeekDelta!).toLocaleString("en-IN")}) this week compared to last week (₹${previousWeekTotal.toLocaleString("en-IN")}).`,
+            });
+          }
+        }
+
+        // Compare budgeted categories against prorated weekly share (allocated * 7 / daysInBudgetMonth)
+        const budgetMap = new Map<string, number>();
+        for (const cb of budget.categoryBudgets || []) {
+          if ((cb.allocatedAmount || 0) > 0) {
+            budgetMap.set(cb.categoryName.trim().toUpperCase(), cb.allocatedAmount);
+          }
+        }
+
+        for (const cat of categoryDistribution) {
+          const monthlyLimit = budgetMap.get(cat.category);
+          if (!monthlyLimit) continue; // Do not declare unbudgeted categories overspent
+          const weeklyPace = Math.round((monthlyLimit * 7) / daysInBudgetMonth);
+          const label = formatCategoryLabel(cat.category);
+          if (cat.amount > weeklyPace && weeklyPace > 0) {
+            overspendingInsights.push({
+              id: `week-pace-${cat.category}`,
+              severity: "WARNING",
+              category: cat.category,
+              title: `${label} Above Weekly Pace`,
+              message: `Spent ₹${cat.amount.toLocaleString("en-IN")} on ${label} this week (prorated weekly pace: ₹${weeklyPace.toLocaleString("en-IN")} from your ₹${monthlyLimit.toLocaleString("en-IN")} monthly budget).`,
+              excessAmount: cat.amount - weeklyPace,
+            });
+          }
+        }
+
+        if (overspendingInsights.length === 0) {
+          overspendingInsights.push({
+            id: "week-neutral",
+            severity: totalExpenses > 0 ? "HEALTHY" : "INFO",
+            title: totalExpenses > 0 ? "Weekly Pace On Track" : "Quiet Week",
+            message:
+              totalExpenses > 0
+                ? `Weekly spending of ₹${totalExpenses.toLocaleString("en-IN")} (avg ₹${dailyAverage.toLocaleString("en-IN")}/day) is tracking within your prorated monthly budget pace.`
+                : `No expenses recorded for ${periodLabel}.`,
+          });
+        }
+      } else {
+        // DAY view insights
+        if (totalExpenses === 0) {
+          overspendingInsights.push({
+            id: "day-zero",
+            severity: "INFO",
+            title: "Zero Spend Day",
+            message: `No expenses recorded on ${periodLabel}.`,
+          });
+        } else {
+          if (highestExpense) {
+            overspendingInsights.push({
+              id: "day-top-tx",
+              severity: "INFO",
+              title: "Largest Daily Outflow",
+              message: `Highest transaction on ${periodLabel}: ₹${highestExpense.amount.toLocaleString("en-IN")} for ${highestExpense.description} (${formatCategoryLabel(highestExpense.category)}).`,
+            });
+          }
+
+          const budgetMap = new Map<string, number>();
+          for (const cb of budget.categoryBudgets || []) {
+            if ((cb.allocatedAmount || 0) > 0) {
+              budgetMap.set(cb.categoryName.trim().toUpperCase(), cb.allocatedAmount);
+            }
+          }
+
+          for (const cat of categoryDistribution) {
+            const monthlyLimit = budgetMap.get(cat.category);
+            if (!monthlyLimit) continue;
+            const dailyPace = Math.round(monthlyLimit / daysInBudgetMonth);
+            const label = formatCategoryLabel(cat.category);
+            if (cat.amount > monthlyLimit) {
+              overspendingInsights.push({
+                id: `day-monthly-breach-${cat.category}`,
+                severity: "CRITICAL",
+                category: cat.category,
+                title: `${label} Single-Day Heavy Spend`,
+                message: `₹${cat.amount.toLocaleString("en-IN")} spent on ${label} already exceeds your full ₹${monthlyLimit.toLocaleString("en-IN")} monthly allocation.`,
+                excessAmount: cat.amount - monthlyLimit,
+              });
+            } else if (cat.amount > dailyPace * 2 && dailyPace > 0) {
+              overspendingInsights.push({
+                id: `day-pace-${cat.category}`,
+                severity: "INFO",
+                category: cat.category,
+                title: `${label} Daily Concentration`,
+                message: `₹${cat.amount.toLocaleString("en-IN")} logged on ${label} today (monthly allocation: ₹${monthlyLimit.toLocaleString("en-IN")}, daily average pace: ₹${dailyPace.toLocaleString("en-IN")}).`,
+              });
+            }
+          }
+        }
+      }
+
+      return {
+        view,
+        timezone,
+        startDate,
+        endDate,
+        anchorDate,
+        month: budgetMonth,
+        periodLabel,
+        summary: {
+          totalExpenses,
+          transactionCount: typedExpenses.length,
+          dailyAverage,
+          highestExpense,
+          highestSpendingDay,
+          highestCategory,
+          previousWeekTotal,
+          weekOverWeekDelta,
+          weekOverWeekPercent,
+        },
+        bars,
+        categoryDistribution,
+        overspendingInsights,
+        transactions: typedExpenses,
+        monthlyOverview,
       };
     }, 600);
   }

@@ -182,6 +182,15 @@ The following files represent the verified Phase 3 Fitness Domain, 5-Sphere Livi
   - Created scheduled cron endpoint `/api/cron/reminders` with `CRON_SECRET` authorization.
   - Enhanced Hunter HUD avatar box with electric cyan neon glow and dynamic Hunter Rank aura scaling.
 
+### [v3.5.0] — 2026-12-12
+- **Financial Intelligence Day / Week / Month Filtering, Dynamic Charts & Ledger Sync Fix**:
+  - Root-cause fix: Unified `/finance` around a single canonical backend pipeline (`GET /api/finance/period` & extended `GET /api/expenses` range support) so KPIs, Expenditure Velocity Chart, Category Distribution Donut Chart, Overspending Insights, and Transactions Ledger always reflect the active period without diverging.
+  - Synchronized TanStack Query keys across `ExpenseModal` and `/finance` via shared `FINANCE_QUERY_KEYS` and `invalidateFinanceQueries` (`src/features/finance/constants/query-keys.ts`).
+  - Added timezone-safe calendar arithmetic helpers (`src/features/finance/utils/date.ts`) with Monday–Sunday week navigation, Day navigation, and Month navigation respecting `UserProfile.timezone`.
+  - Upgraded `ExpenditureVelocityChart` with intraday hourly breakdown (from `createdAt` timestamps) for `DAY` view, 7-day bars for `WEEK` view, selected-date cyan glow highlight, hover tooltips, and live hover synchronization with `FinancialDonutChart` (restoring period distribution on pointer leave).
+  - Added inline Edit & Delete actions + dynamic custom category filter options in the `/finance` Transactions Ledger via `ExpenseModal`.
+  - Verified 0 TypeScript errors, finance date/timezone unit tests passing, and full production build passing cleanly.
+
 ### [v3.4.0] — 2026-11-23
 - Implemented Hybrid Redis & In-Memory High-Speed Caching Architecture (`ioredis` + resilient in-memory LRU fallback):
   - Created `src/lib/redis.ts` with connection resilience, lazy loading, and failure safety.

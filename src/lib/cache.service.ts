@@ -171,6 +171,8 @@ export class CacheService {
     financeAnalytics: (userId: string, month: string) => `user:${userId}:finance:analytics:${month}`,
     financeReport: (userId: string, month: string) => `user:${userId}:finance:report:${month}`,
     financeBudget: (userId: string, month: string) => `user:${userId}:finance:budget:${month}`,
+    financePeriod: (userId: string, view: string, key: string) =>
+      `user:${userId}:finance:period:${view}:${key}`,
     fitnessOverview: (userId: string) => `user:${userId}:fitness:overview`,
     fitnessProgression: (userId: string, exercise: string) => `user:${userId}:fitness:progression:${exercise}`,
   };
