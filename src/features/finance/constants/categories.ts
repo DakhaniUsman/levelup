@@ -134,3 +134,44 @@ export function getCategoryIcon(rawCategory: string | undefined | null): LucideI
   if (key.includes("FAMILY") || key.includes("HOME")) return Heart;
   return Tag;
 }
+
+const CATEGORY_COLOR_MAP: Record<string, string> = {
+  FOOD: "#10B981",
+  RENT: "#00F0FF",
+  ELECTRICITY_BILL: "#F59E0B",
+  EB: "#F59E0B",
+  HOME_SUPPORT: "#8A2BE2",
+  HOME: "#8A2BE2",
+  TRAVELLING: "#38BDF8",
+  TRAVEL: "#38BDF8",
+  ENTERTAINMENT: "#6366F1",
+  OUTING: "#14B8A6",
+  PERSONAL: "#EC4899",
+  MISCELLANEOUS: "#64748B",
+  MISC: "#64748B",
+};
+
+const CUSTOM_COLOR_FALLBACKS = [
+  "#22D3EE",
+  "#A855F7",
+  "#34D399",
+  "#FB7185",
+  "#FBBF24",
+  "#60A5FA",
+];
+
+/**
+ * Returns a consistent, deterministic color hex for a given category.
+ */
+export function getCategoryColor(rawCategory: string | undefined | null): string {
+  if (!rawCategory) return "#64748B";
+  const key = rawCategory.trim().toUpperCase();
+  if (CATEGORY_COLOR_MAP[key]) {
+    return CATEGORY_COLOR_MAP[key];
+  }
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return CUSTOM_COLOR_FALLBACKS[hash % CUSTOM_COLOR_FALLBACKS.length];
+}

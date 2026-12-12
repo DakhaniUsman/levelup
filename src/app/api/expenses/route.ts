@@ -12,8 +12,15 @@ const CreateExpenseSchema = z.object({
   amount: z.number().positive("Amount must be greater than 0"),
   category: z.string().min(1, "Category is required").max(50),
   description: z.string().min(1, "Description is required").max(250),
-  targetDate: z.string().optional(),
+  targetDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "targetDate must be in YYYY-MM-DD format")
+    .optional(),
 });
+
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -27,20 +34,51 @@ export async function GET(req: NextRequest) {
     const timezone = profile?.timezone || "UTC";
 
     const { searchParams } = new URL(req.url);
-    const targetDate = searchParams.get("targetDate") || ProtocolService.getTodayDateString(timezone);
+    const startDate = searchParams.get("startDate");
+    const endDate = searchParams.get("endDate");
+    const month = searchParams.get("month");
+    const category = searchParams.get("category");
+    const targetDateParam = searchParams.get("targetDate");
 
-    const expenses = await Expense.find({
-      userId: session.userId,
-      targetDate,
-    }).sort({ createdAt: -1 });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const query: Record<string, any> = { userId: session.userId };
 
-    const totalSpent = expenses.reduce((sum, item) => sum + item.amount, 0);
+    let resolvedTargetDate: string | undefined;
 
-    return successResponse({
-      expenses,
-      totalSpent,
-      targetDate,
-    }, "Expenses retrieved successfully");
+    if (startDate && endDate) {
+      query.targetDate = { $gte: startDate, $lte: endDate };
+    } else if (month) {
+      query.targetDate = { $regex: new RegExp(`^${escapeRegex(month)}`) };
+    } else {
+      resolvedTargetDate = targetDateParam || ProtocolService.getTodayDateString(timezone);
+      query.targetDate = resolvedTargetDate;
+    }
+
+    if (category && category.trim().toUpperCase() !== "ALL") {
+      query.category = {
+        $regex: new RegExp(`^${escapeRegex(category.trim())}$`, "i"),
+      };
+    }
+
+    const expenses = await Expense.find(query)
+      .sort({ targetDate: -1, createdAt: -1 })
+      .lean();
+
+    const totalSpent = expenses.reduce((sum, item) => sum + (item.amount || 0), 0);
+
+    return successResponse(
+      {
+        expenses,
+        totalSpent,
+        count: expenses.length,
+        targetDate: resolvedTargetDate,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
+        month: month || undefined,
+        timezone,
+      },
+      "Expenses retrieved successfully"
+    );
   } catch (error) {
     return handleApiError(error);
   }
@@ -71,7 +109,7 @@ export async function POST(req: NextRequest) {
     });
 
     // Refresh protocol financial sphere
-    await ProtocolService.getOrCreateTodayProtocol(session.userId, timezone);
+    await ProtocolService.syncExpenseAudit(session.userId, timezone);
 
     // Invalidate finance and dashboard caches
     await CacheService.invalidateFinance(session.userId);
@@ -81,4 +119,3 @@ export async function POST(req: NextRequest) {
     return handleApiError(error);
   }
 }
-

@@ -125,21 +125,26 @@ Expenses logged across the application store canonical records in the `Expense` 
 Expense Entry (Ledger / Dashboard / Protocol)
        │
        ▼
-POST / PATCH /api/expenses
+POST / PATCH / DELETE /api/expenses
        │
        ├─► ProtocolService.syncExpenseAudit(userId, timezone) [Syncs Financial Sphere]
        │
-       └─► Invalidate TanStack Keys: ["expenses-today"], ["daily-protocol"], ["dashboard-stats"],
-                                     ["finance-overview"], ["finance-analytics"],
-                                     ["finance-budget"], ["finance-report"]
+       ├─► CacheService.invalidateFinance(userId) [Clears user:{id}:finance:* & dashboard]
+       │
+       └─► invalidateFinanceQueries(queryClient) [Shared keys in constants/query-keys.ts]
+           Invalidates: ["finance"], ["financial-overview"], ["spending-trends"],
+                        ["financial-report"], ["monthly-budget"], ["expenses"],
+                        ["expenses-today"], ["daily-protocol"], ["dashboard-stats"]
 ```
 
 ### 7.2 Monthly Budgeting & Financial Intelligence Engine
+- **Unified Period Analytics (`GET /api/finance/period`)**: Single canonical backend endpoint powering `DAY`, `WEEK` (Monday–Sunday), and `MONTH` views from `FinancialAnalyticsService.getPeriodAnalytics`. Ensures KPI cards, `ExpenditureVelocityChart`, `FinancialDonutChart` (including interactive date/hour hover previews), `OverspendingInsightsPanel` (prorated weekly/daily pacing & month budgets), and the Transactions Ledger all derive strictly from the same `[startDate, endDate]` `Expense` query in the user's configured IANA timezone (`UserProfile.timezone`).
+- **Date Range Expense API (`GET /api/expenses`)**: Supports `startDate` + `endDate`, `month`, `category`, or default single-day `targetDate` (backward compatible for `ExpenseModal`).
 - **Monthly Isolation**: Each month is uniquely partitioned in the `MonthlyBudget` collection by `{ userId: 1, month: "YYYY-MM" }`.
 - **Multiple Income Streams**: Planned vs. actual tracking for base salary, freelancing, investments, etc.
 - **Budget vs. Actual Variance**: Dynamic calculations of total spent, budget variance, net savings, and savings rate percentage ($(\text{actualIncome} - \text{actualExpenses}) / \text{actualIncome} \times 100$).
-- **Overspending Warning System**: Visual and programmatic status triggers (`NORMAL`, `WARNING` at $>80\%$, `CRITICAL` at $>100\%$).
-- **Daily Spending & Category Analytics**: SVG HUD bar chart for daily expense velocity and category percentage breakdown.
+- **Overspending Warning System**: Visual and programmatic status triggers (`CRITICAL`, `WARNING`, `INFO`, `HEALTHY`), comparing monthly allocations vs actuals in `MONTH` view and prorated budget pacing / week-over-week trends in `WEEK` and `DAY` views.
+- **Daily Spending & Category Analytics**: Interactive SVG `ExpenditureVelocityChart` with selected-date cyan glow highlight, tooltips, and live hover sync with `FinancialDonutChart`.
 - **Executive Monthly Report**: Automatically computes largest expense categories, top spending day, daily averages, and actionable behavioral recommendations.
 
 ### 7.3 Expense Category Expansion (Rent, EB, Home Support)
